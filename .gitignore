@@ -1,0 +1,24 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.venv/
+
+# Secrets and local state
+.env
+*.token
+
+# Conversion/download artefacts
+work/
+outputs/
+*.gguf
+*.safetensors
+*.part
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

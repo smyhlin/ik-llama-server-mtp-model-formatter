@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=69", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ik-llama-server-mtp-model-formatter"
+version = "1.0.0"
+description = "Terminal workflow for formatting official Gemma 4 MTP assistant models as ik_llama.cpp GGUF Hugging Face repositories."
+readme = "README.md"
+requires-python = ">=3.10"
+authors = [{name = "Sergio Mykhlin"}]
+dependencies = [
+  "huggingface_hub>=0.32.0",
+  "rich>=13.7.0",
+]
+keywords = ["gemma-4", "gguf", "mtp", "ik_llama.cpp", "huggingface", "speculative-decoding"]
+classifiers = [
+  "Environment :: Console",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0", "ruff>=0.6"]
+
+[project.scripts]
+ik-mtp-formatter = "ik_mtp_formatter.cli:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 110
+target-version = "py310"
