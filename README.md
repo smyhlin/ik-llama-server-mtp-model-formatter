@@ -177,6 +177,19 @@ benchmarks/31b/recommended_serve_profile.json
 benchmarks/31b/logs/
 ```
 
+### Live benchmark visibility
+
+Both `auto-run` and `bench-run` now display a live terminal workflow while inference is running:
+
+```text
+▶ Benchmarking e2b: 9 profiles, 3 prompts × 2 repetitions; logs → benchmarks/e2b/logs
+⠙ Loading [1/9] e2b-q8_0-baseline · 6s · server alive
+✓ PASS e2b-q8_0-baseline · 89.61 tok/s · 6 requests · 18.4s
+⠸ Measuring e2b-q8_0-mtp-q8_0-d1 · 112.20 tok/s avg 111.47
+```
+
+The display shows: profile-level progress, model-load waiting time, warm-up activity, each measured request result, profile `PASS`/`FAILED` status, useful failure diagnostics and log paths, any acceptance percentage exposed by the runtime log, and a final leaderboard with the best MTP serve profile. Large target models may legitimately spend time in the `Loading` phase; the live elapsed timer distinguishes normal startup from an unresponsive tool.
+
 `recommended_serve_profile.json` selects the fastest measured **MTP** profile. Health checks tolerate transient connection resets while large models are initializing, and a genuinely failing profile is recorded/skipped rather than aborting every remaining Q8/BF16 test. Logs preserve available speculative/MTP/acceptance diagnostic lines for later inspection.
 
 ## Start the local API endpoint

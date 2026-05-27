@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.2.0 — Live benchmark observability and actionable failure reporting
+
+- Added Rich live benchmark progress for both `auto-run` and `bench-run`: profile counters, active phase, loading elapsed time, request progress, and live throughput.
+- Emits explicit `PASS` / `FAILED` records per benchmark profile instead of appearing stalled after plan creation.
+- Prints a completed leaderboard with average/min/max tokens per second, acceptance percentage when present in runtime logs, and the selected best MTP API profile.
+- Shows actionable failed-profile diagnostics and retained log locations while continuing remaining profiles.
+- Records total benchmark elapsed time in JSON results and exposes structured progress events internally.
+
 ## 2.1.4 — Self-healing uv converter environment and nested index fix
 
 - Correctly handles the PyTorch CPU index declared in nested `ik_llama.cpp/requirements/*.txt` files.

@@ -5,9 +5,12 @@ import json
 import os
 import sys
 from pathlib import Path
+from statistics import mean
+from typing import Any
 
 from rich.console import Console
 from rich.panel import Panel
+from rich.progress import BarColumn, Progress, SpinnerColumn, TaskProgressColumn, TextColumn, TimeElapsedColumn
 from rich.table import Table
 
 from .benchmark import BenchmarkError, execute_benchmark_plan
@@ -29,6 +32,176 @@ from .targets import fetch_target_catalogue, parse_target_quants
 from .ui import run_tui
 
 console = Console()
+
+
+class BenchmarkConsoleReporter:
+    """Live benchmark status renderer for automatic and manual sweeps."""
+
+    def __init__(self, output: Console) -> None:
+        self.console = output
+        self.progress = Progress(
+            SpinnerColumn(),
+            TextColumn("{task.description}"),
+            BarColumn(bar_width=28),
+            TaskProgressColumn(),
+            TimeElapsedColumn(),
+            console=output,
+            transient=False,
+            refresh_per_second=8,
+        )
+        self.started = False
+        self.overall_task: int | None = None
+        self.profile_task: int | None = None
+        self.model_key: str | None = None
+
+    def _start(self) -> None:
+        if not self.started:
+            self.progress.start()
+            self.started = True
+
+    def close(self) -> None:
+        if self.started:
+            self.progress.stop()
+            self.started = False
+        self.overall_task = None
+        self.profile_task = None
+
+    def emit(self, event: dict[str, Any]) -> None:
+        kind = event["kind"]
+        if kind == "benchmark_start":
+            self.close()
+            self._start()
+            self.model_key = str(event["model_key"])
+            total = int(event["profile_total"])
+            requests = int(event["measured_request_total"])
+            self.overall_task = self.progress.add_task(
+                f"[bold cyan]{self.model_key}[/] profiles · {requests} measured requests", total=total
+            )
+            self.profile_task = self.progress.add_task("Waiting to start first profile", total=1)
+            self.progress.console.print(
+                f"[bold cyan]▶ Benchmarking {self.model_key}[/bold cyan]: {total} profiles, "
+                f"{event['prompt_count']} prompts × {event['repetitions']} repetitions; "
+                f"logs → [dim]{event['bundle']}/logs[/dim]"
+            )
+            return
+        if not self.started:
+            return
+        assert self.profile_task is not None
+        if kind == "profile_start":
+            label = event["profile_id"]
+            self.progress.reset(
+                self.profile_task,
+                total=int(event["steps_total"]),
+                completed=0,
+                description=f"[yellow]Loading[/] [{event['profile_index']}/{event['profile_total']}] {label}",
+            )
+        elif kind == "phase":
+            phase = event.get("phase")
+            if phase == "loading":
+                elapsed = float(event.get("elapsed_seconds", 0.0))
+                self.progress.update(
+                    self.profile_task,
+                    description=(
+                        f"[yellow]Loading[/] [{event['profile_index']}/{event['profile_total']}] "
+                        f"{event['profile_id']} · {elapsed:.0f}s · server alive"
+                    ),
+                )
+            elif phase == "warmup":
+                self.progress.update(
+                    self.profile_task,
+                    description=f"[magenta]Warm-up[/] {event['profile_id']} · {event['message']}",
+                )
+            elif phase == "measuring":
+                self.progress.update(
+                    self.profile_task,
+                    description=f"[cyan]Measuring[/] {event['profile_id']} · {event['message']}",
+                )
+        elif kind == "server_ready":
+            self.progress.update(
+                self.profile_task,
+                description=f"[green]Loaded[/] {event['profile_id']} in {event['elapsed_seconds']:.1f}s · warming up",
+            )
+        elif kind == "warmup_completed":
+            self.progress.update(self.profile_task, completed=int(event["step_index"]))
+        elif kind == "measurement_completed":
+            speed = event.get("tokens_per_second")
+            average = event.get("average_tokens_per_second")
+            rendered = f"{speed:.2f} tok/s" if speed is not None else "no token count"
+            avg_rendered = f"avg {average:.2f}" if average is not None else ""
+            self.progress.update(
+                self.profile_task,
+                completed=int(event["step_index"]),
+                description=f"[cyan]Measured[/] {event['profile_id']} · {rendered} {avg_rendered}",
+            )
+        elif kind == "profile_completed":
+            self.progress.update(self.profile_task, completed=self.progress.tasks[self.profile_task].total or 1)
+            if self.overall_task is not None:
+                self.progress.advance(self.overall_task)
+            avg = event.get("average_tokens_per_second")
+            rate = f"{avg:.2f} tok/s" if avg is not None else "no token count"
+            acceptance = event.get("runtime_diagnostics", {}).get("acceptance_percent")
+            acceptance_text = f" · accept {acceptance:.2f}%" if acceptance is not None else ""
+            self.progress.console.print(
+                f"[green]✓ PASS[/green] {event['profile_id']} · {rate}{acceptance_text} · "
+                f"{event['request_count']} requests · {event['elapsed_seconds']:.1f}s"
+            )
+        elif kind == "profile_failed":
+            if self.overall_task is not None:
+                self.progress.advance(self.overall_task)
+            self.progress.update(
+                self.profile_task,
+                completed=self.progress.tasks[self.profile_task].total or 1,
+                description=f"[red]FAILED[/] {event['profile_id']}",
+            )
+            diagnostic = event.get("diagnostic_summary") or event["error"]
+            self.progress.console.print(
+                Panel(
+                    f"[red]{diagnostic}[/red]\n[dim]Log: {event['log_path']}[/dim]",
+                    title=f"✗ FAILED {event['profile_id']}",
+                    border_style="red",
+                )
+            )
+        elif kind == "benchmark_completed":
+            self.close()
+            self._render_leaderboard(event)
+
+    def _render_leaderboard(self, event: dict[str, Any]) -> None:
+        grouped: dict[str, list[float]] = {}
+        for measurement in event.get("measurements", []):
+            speed = measurement.get("wall_tokens_per_second")
+            if speed is not None:
+                grouped.setdefault(measurement["profile_id"], []).append(float(speed))
+        table = Table(title=f"{event['model_key']} benchmark leaderboard")
+        table.add_column("Rank", justify="right")
+        table.add_column("Profile", style="cyan")
+        table.add_column("Requests", justify="right")
+        table.add_column("Average tok/s", justify="right")
+        table.add_column("Range", justify="right")
+        table.add_column("Acceptance", justify="right")
+        acceptance_by_profile: dict[str, float] = {}
+        for measurement in event.get("measurements", []):
+            acceptance = measurement.get("runtime_diagnostics", {}).get("acceptance_percent")
+            if acceptance is not None:
+                acceptance_by_profile[measurement["profile_id"]] = float(acceptance)
+        ordered = sorted(grouped.items(), key=lambda item: mean(item[1]), reverse=True)
+        for rank, (profile, speeds) in enumerate(ordered, start=1):
+            acceptance = acceptance_by_profile.get(profile)
+            acceptance_text = f"{acceptance:.2f}%" if acceptance is not None else "-"
+            table.add_row(str(rank), profile, str(len(speeds)), f"{mean(speeds):.2f}", f"{min(speeds):.2f}–{max(speeds):.2f}", acceptance_text)
+        if ordered:
+            self.console.print(table)
+        chosen = event.get("selected_profile")
+        if chosen:
+            self.console.print(
+                f"[bold green]✓ Best MTP API profile:[/bold green] {chosen['selected_profile_id']} "
+                f"({chosen['average_wall_tokens_per_second']:.2f} tok/s average)"
+            )
+        failures = event.get("failures", [])
+        if failures:
+            self.console.print(f"[yellow]{len(failures)} profile(s) failed; their log paths are recorded in the summary.[/yellow]")
+        self.console.print(
+            f"[dim]Elapsed: {event['elapsed_seconds']:.1f}s · Summary: {event['result_markdown']} · JSON: {event['result_json']}[/dim]"
+        )
 
 
 def add_shared_pipeline_args(parser: argparse.ArgumentParser) -> None:
@@ -388,7 +561,12 @@ def execute_cli(args: argparse.Namespace, *, upload_only: bool) -> None:
         benchmark_warmup_requests=args.warmup_requests,
     )
     console.print_json(json.dumps(cfg.public_summary()))
-    PipelineRunner(cfg, print_event).run()
+    reporter = BenchmarkConsoleReporter(console) if cfg.execute_benchmarks and not cfg.dry_run else None
+    try:
+        PipelineRunner(cfg, print_event, benchmark_progress=reporter.emit if reporter else None).run()
+    finally:
+        if reporter:
+            reporter.close()
 
 
 def run_auto(args: argparse.Namespace) -> None:
@@ -450,7 +628,11 @@ def run_auto(args: argparse.Namespace) -> None:
         benchmark_repetitions=args.repetitions,
         benchmark_warmup_requests=args.warmup_requests,
     )
-    PipelineRunner(cfg, print_event).run()
+    reporter = BenchmarkConsoleReporter(console)
+    try:
+        PipelineRunner(cfg, print_event, benchmark_progress=reporter.emit).run()
+    finally:
+        reporter.close()
     missing_best = [key for key in models if not (args.benchmark_root / key / "recommended_serve_profile.json").exists()]
     if missing_best:
         console.print(
@@ -469,15 +651,20 @@ def print_event(event: PipelineEvent) -> None:
 
 
 def run_benchmark_command(args: argparse.Namespace) -> None:
-    results_json, results_md = execute_benchmark_plan(
-        plan_path=args.plan,
-        llama_server=args.llama_server,
-        port=args.port,
-        startup_timeout=args.startup_timeout,
-        repetitions=args.repetitions,
-        prompts=args.prompt,
-        warmup_requests=args.warmup_requests,
-    )
+    reporter = BenchmarkConsoleReporter(console)
+    try:
+        results_json, results_md = execute_benchmark_plan(
+            plan_path=args.plan,
+            llama_server=args.llama_server,
+            port=args.port,
+            startup_timeout=args.startup_timeout,
+            repetitions=args.repetitions,
+            prompts=args.prompt,
+            warmup_requests=args.warmup_requests,
+            emit=reporter.emit,
+        )
+    finally:
+        reporter.close()
     console.print(f"[green]✓[/green] Benchmark JSON: {results_json}")
     console.print(f"[green]✓[/green] Benchmark summary: {results_md}")
     console.print(f"[green]✓[/green] Best serving profile: {args.plan.parent / 'recommended_serve_profile.json'}")

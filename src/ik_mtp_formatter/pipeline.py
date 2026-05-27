@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable
 
-from .benchmark import BenchmarkError, execute_benchmark_plan, write_benchmark_bundle
+from .benchmark import BenchmarkError, ProgressSink, execute_benchmark_plan, write_benchmark_bundle
 from .config import PipelineConfig
 from .hardware import detect_hardware
 from .models import FORMAT_LABELS, MODEL_REGISTRY, ModelSpec
@@ -34,10 +34,13 @@ EventSink = Callable[[PipelineEvent], None]
 
 
 class PipelineRunner:
-    def __init__(self, config: PipelineConfig, emit: EventSink | None = None) -> None:
+    def __init__(
+        self, config: PipelineConfig, emit: EventSink | None = None, benchmark_progress: ProgressSink | None = None
+    ) -> None:
         config.validate()
         self.config = config
         self.emit = emit or (lambda event: None)
+        self.benchmark_progress = benchmark_progress
         self.converter_dir = config.converter_source_dir or (config.work_root / "ik_llama.cpp")
         self.converter_venv_dir = config.converter_venv_dir or (config.work_root / ".venvs" / "ik-gguf-converter")
         self.converter_python: Path | None = None
@@ -505,6 +508,7 @@ class PipelineRunner:
                     repetitions=self.config.benchmark_repetitions,
                     warmup_requests=self.config.benchmark_warmup_requests,
                     continue_on_error=self.config.benchmark_continue_on_error,
+                    emit=self.benchmark_progress,
                 )
             except BenchmarkError as exc:
                 raise PipelineError(str(exc)) from exc
