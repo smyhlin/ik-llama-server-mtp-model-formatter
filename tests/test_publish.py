@@ -26,6 +26,7 @@ def test_writes_push_ready_hf_repository(tmp_path: Path) -> None:
     manifest = json.loads((folder / "conversion_manifest.json").read_text())
     assert len(manifest["artifacts"]) == 2
     assert manifest["compatibility"]["target_family"] == "Gemma 4 E4B IT"
+    assert "bartowski/google_gemma-4-E4B-it-GGUF" in (folder / "README.md").read_text()
     assert (folder / ".gitattributes").exists()
     assert verify_publish_repository(folder) == []
 

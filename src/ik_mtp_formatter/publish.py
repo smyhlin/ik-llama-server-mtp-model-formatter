@@ -22,7 +22,9 @@ def human_mib(size: int) -> str:
     return f"{size / 1024 / 1024:.2f} MiB"
 
 
-def build_artifact_records(repo_folder: Path, formats: Iterable[str], spec: ModelSpec) -> list[dict[str, Any]]:
+def build_artifact_records(
+    repo_folder: Path, formats: Iterable[str], spec: ModelSpec
+) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
     for output_format in formats:
         artifact = repo_folder / spec.artifact_filename(output_format)
@@ -81,11 +83,15 @@ def write_publish_repository(
         "artifacts": records,
         "created_utc": created,
     }
-    (repo_folder / "conversion_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+    (repo_folder / "conversion_manifest.json").write_text(
+        json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
+    )
     (repo_folder / "SHA256SUMS").write_text(
         "".join(f"{record['sha256']}  {record['filename']}\n" for record in records), encoding="utf-8"
     )
-    (repo_folder / ".gitattributes").write_text("*.gguf filter=lfs diff=lfs merge=lfs -text\n", encoding="utf-8")
+    (repo_folder / ".gitattributes").write_text(
+        "*.gguf filter=lfs diff=lfs merge=lfs -text\n", encoding="utf-8"
+    )
     (repo_folder / "README.md").write_text(render_model_card(spec, records, manifest), encoding="utf-8")
     return manifest
 
@@ -116,7 +122,9 @@ tags:
 This repository contains GGUF conversions of Google's official
 [`{spec.assistant_repo}`](https://huggingface.co/{spec.assistant_repo}) assistant model.
 It is an **MTP drafter**, not a standalone chat model: pair it with the matching target
-[`{spec.target_repo}`](https://huggingface.co/{spec.target_repo}) in `ik_llama.cpp`.
+[`{spec.target_repo}`](https://huggingface.co/{spec.target_repo}) in `ik_llama.cpp`. For local paired
+testing, the formatter can download a user-selected target GGUF quant from
+[`{spec.target_gguf_repo}`](https://huggingface.co/{spec.target_gguf_repo}).
 
 ## Files
 
@@ -129,22 +137,24 @@ It is an **MTP drafter**, not a standalone chat model: pair it with the matching
 | Item | Value |
 |---|---|
 | Matching target | `{spec.target_repo}` |
+| Selectable prebuilt target GGUF source | `{spec.target_gguf_repo}` |
 | Runtime | `ikawrakow/ik_llama.cpp` |
 | Assistant role | Gemma 4 Multi-Token Prediction (MTP) drafter |
-| Source commit | `{manifest['source']['commit']}` |
-| Converter commit | `{manifest['converter']['commit']}` |
+| Source commit | `{manifest["source"]["commit"]}` |
+| Converter commit | `{manifest["converter"]["commit"]}` |
 
 ## Example server invocation
 
 The target model file is intentionally a placeholder: choose a compatible GGUF of
-`{spec.target_repo}` and pair it with one assistant artifact from this repository.
+`{spec.target_repo}` or use the formatter benchmark flow to select/download one from
+`{spec.target_gguf_repo}`, then pair it with one assistant artifact from this repository.
 
 ```bash
 ./build/bin/llama-server \\
-  --model /models/{spec.target_repo.split('/')[-1]}-TARGET.gguf \\
+  --model /models/{spec.target_repo.split("/")[-1]}-TARGET.gguf \\
   --spec-type mtp \\
   -md /models/{example_filename} \\
-  -ngl 999 -ngld 999 --jinja \\
+  -ngl 999 -ngld 99 --jinja \\
   --draft-max 3 --draft-p-min 0.0
 ```
 

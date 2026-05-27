@@ -9,9 +9,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable
 
+from .benchmark import BenchmarkError, execute_benchmark_plan, write_benchmark_bundle
 from .config import PipelineConfig
+from .hardware import detect_hardware
 from .models import FORMAT_LABELS, MODEL_REGISTRY, ModelSpec
 from .publish import verify_publish_repository, write_publish_repository
+from .targets import dry_run_selection, fetch_target_catalogue
 
 
 class PipelineError(RuntimeError):
@@ -36,6 +39,7 @@ class PipelineRunner:
         self.emit = emit or (lambda event: None)
         self.converter_dir = config.work_root / "ik_llama.cpp"
         self.sources_dir = config.work_root / "sources"
+        self.targets_dir = config.work_root / "benchmark-targets"
         self.converter_commit: str | None = None
 
     def event(self, kind: str, message: str, *, model: str | None = None, stage: str | None = None) -> None:
@@ -44,6 +48,7 @@ class PipelineRunner:
     def run(self) -> list[Path]:
         self.config.work_root.mkdir(parents=True, exist_ok=True)
         self.config.output_root.mkdir(parents=True, exist_ok=True)
+        self.config.benchmark_root.mkdir(parents=True, exist_ok=True)
         built: list[Path] = []
         self.event("info", f"Starting stages: {', '.join(self.config.stages)}")
 
@@ -54,8 +59,15 @@ class PipelineRunner:
         if "optimize" in self.config.stages:
             self.prepare_converter()
             for key in self.config.models:
-                folder = self.optimize_model(MODEL_REGISTRY[key])
-                built.append(folder)
+                built.append(self.optimize_model(MODEL_REGISTRY[key]))
+
+        if "target_download" in self.config.stages:
+            for key in self.config.models:
+                self.download_target_gguf(MODEL_REGISTRY[key])
+
+        if "benchmark" in self.config.stages:
+            for key in self.config.models:
+                built.append(self.prepare_benchmark(MODEL_REGISTRY[key]))
 
         if "upload" in self.config.stages:
             for key in self.config.models:
@@ -73,28 +85,36 @@ class PipelineRunner:
     def source_metadata_path(self, spec: ModelSpec) -> Path:
         return self.source_folder(spec) / ".ik_mtp_source.json"
 
+    def target_folder(self, spec: ModelSpec) -> Path:
+        return self.targets_dir / spec.key / self.config.target_quants[spec.key]
+
+    def target_metadata_path(self, spec: ModelSpec) -> Path:
+        return self.target_folder(spec) / ".ik_mtp_target.json"
+
     def download_source(self, spec: ModelSpec) -> Path:
         stage = "download"
         folder = self.source_folder(spec)
         folder.mkdir(parents=True, exist_ok=True)
-        self.event("stage", f"Hugging Face snapshot: {spec.assistant_repo}", model=spec.key, stage=stage)
+        self.event(
+            "stage", f"Hugging Face assistant snapshot: {spec.assistant_repo}", model=spec.key, stage=stage
+        )
         if self.config.dry_run:
             metadata = {
                 "repository": spec.assistant_repo,
                 "revision_requested": self.config.source_revision,
                 "commit": "DRY_RUN_SOURCE_COMMIT",
             }
-            self.source_metadata_path(spec).write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
-            self.event("success", "Dry-run snapshot prepared.", model=spec.key, stage=stage)
+            self.source_metadata_path(spec).write_text(
+                json.dumps(metadata, indent=2) + "\n", encoding="utf-8"
+            )
+            self.event("success", "Dry-run assistant snapshot prepared.", model=spec.key, stage=stage)
             return folder
         try:
             from huggingface_hub import HfApi, snapshot_download
 
             api = HfApi(token=self.config.hf_token)
             info = api.model_info(
-                repo_id=spec.assistant_repo,
-                revision=self.config.source_revision,
-                token=self.config.hf_token,
+                repo_id=spec.assistant_repo, revision=self.config.source_revision, token=self.config.hf_token
             )
             snapshot_download(
                 repo_id=spec.assistant_repo,
@@ -102,7 +122,7 @@ class PipelineRunner:
                 local_dir=str(folder),
                 token=self.config.hf_token,
             )
-        except Exception as exc:  # network and HF errors need one contextual error
+        except Exception as exc:
             raise PipelineError(f"Failed downloading {spec.assistant_repo}: {exc}") from exc
         metadata = {
             "repository": spec.assistant_repo,
@@ -110,19 +130,109 @@ class PipelineRunner:
             "commit": info.sha,
         }
         self.source_metadata_path(spec).write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
-        self.event("success", f"Pinned source commit {info.sha}", model=spec.key, stage=stage)
+        self.event("success", f"Pinned assistant source commit {info.sha}", model=spec.key, stage=stage)
         return folder
 
     def read_source_metadata(self, spec: ModelSpec) -> dict[str, str]:
         path = self.source_metadata_path(spec)
         if not path.exists():
             raise PipelineError(
-                f"No downloaded snapshot metadata for {spec.key}. Include the download stage before optimize."
+                f"No downloaded assistant metadata for {spec.key}. Include the download stage before optimize."
             )
         try:
             return json.loads(path.read_text(encoding="utf-8"))
         except json.JSONDecodeError as exc:
             raise PipelineError(f"Damaged source metadata file: {path}") from exc
+
+    def download_target_gguf(self, spec: ModelSpec) -> Path:
+        stage = "target_download"
+        quant = self.config.target_quants[spec.key]
+        folder = self.target_folder(spec)
+        metadata_path = self.target_metadata_path(spec)
+        folder.mkdir(parents=True, exist_ok=True)
+        self.event(
+            "stage",
+            f"Benchmark target GGUF: {spec.target_gguf_repo} / {quant}",
+            model=spec.key,
+            stage=stage,
+        )
+        if metadata_path.exists() and not self.config.force:
+            metadata = self._read_json(metadata_path)
+            existing = [folder / path for path in metadata.get("files", [])]
+            if existing and all(path.is_file() for path in existing):
+                self.event(
+                    "info",
+                    f"Reusing downloaded target {quant} ({len(existing)} file(s)).",
+                    model=spec.key,
+                    stage=stage,
+                )
+                return folder
+        if self.config.dry_run:
+            selection = dry_run_selection(spec, quant)
+            target_commit = "DRY_RUN_TARGET_COMMIT"
+            for remote_file in selection.files:
+                target_path = folder / remote_file
+                target_path.parent.mkdir(parents=True, exist_ok=True)
+                target_path.write_bytes(f"DRY RUN TARGET GGUF {spec.target_gguf_repo} {quant}\n".encode())
+        else:
+            try:
+                from huggingface_hub import snapshot_download
+
+                catalogue, target_commit = fetch_target_catalogue(
+                    spec,
+                    revision=self.config.target_revision,
+                    token=self.config.hf_token,
+                )
+                if quant not in catalogue:
+                    choices = ", ".join(catalogue)
+                    raise PipelineError(
+                        f"Quant {quant} is not available for {spec.key}. Available: {choices}"
+                    )
+                selection = catalogue[quant]
+                snapshot_download(
+                    repo_id=spec.target_gguf_repo,
+                    revision=target_commit,
+                    allow_patterns=list(selection.files),
+                    local_dir=str(folder),
+                    token=self.config.hf_token,
+                )
+            except PipelineError:
+                raise
+            except Exception as exc:
+                raise PipelineError(
+                    f"Failed downloading target GGUF {spec.target_gguf_repo} / {quant}: {exc}"
+                ) from exc
+        metadata = {
+            "repository": spec.target_gguf_repo,
+            "target_model": spec.target_repo,
+            "revision_requested": self.config.target_revision,
+            "commit": target_commit,
+            "quant": selection.quant,
+            "split": selection.split,
+            "files": list(selection.files),
+            "primary_file": selection.primary_remote_file,
+        }
+        metadata_path.write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
+        self.event(
+            "success",
+            f"Target {quant} ready ({len(selection.files)} GGUF file(s)); primary: {selection.primary_remote_file}",
+            model=spec.key,
+            stage=stage,
+        )
+        return folder
+
+    def read_target_metadata(self, spec: ModelSpec) -> dict[str, object]:
+        path = self.target_metadata_path(spec)
+        if not path.exists():
+            raise PipelineError(
+                f"No downloaded target GGUF metadata for {spec.key}/{self.config.target_quants[spec.key]}. "
+                "Include target_download before benchmark."
+            )
+        metadata = self._read_json(path)
+        primary = self.target_folder(spec) / str(metadata.get("primary_file", ""))
+        if not primary.is_file():
+            raise PipelineError(f"Target GGUF primary file is missing: {primary}")
+        return metadata
 
     def prepare_converter(self) -> None:
         stage = "optimize"
@@ -138,12 +248,18 @@ class PipelineRunner:
             self._run(["git", "clone", self.config.ik_repo, str(self.converter_dir)], stage=stage)
         self._run(["git", "-C", str(self.converter_dir), "fetch", "origin", self.config.ik_ref], stage=stage)
         self._run(["git", "-C", str(self.converter_dir), "checkout", "--force", "FETCH_HEAD"], stage=stage)
-        self.converter_commit = self._capture(["git", "-C", str(self.converter_dir), "rev-parse", "HEAD"]).strip()
+        self.converter_commit = self._capture(
+            ["git", "-C", str(self.converter_dir), "rev-parse", "HEAD"]
+        ).strip()
         if self.config.install_converter_requirements:
             requirements = self.converter_dir / "requirements.txt"
             if requirements.exists():
-                self.event("info", "Installing converter Python requirements in the active venv.", stage=stage)
-                self._run([sys.executable, "-m", "pip", "install", "-q", "-r", str(requirements)], stage=stage)
+                self.event(
+                    "info", "Installing converter Python requirements in the active venv.", stage=stage
+                )
+                self._run(
+                    [sys.executable, "-m", "pip", "install", "-q", "-r", str(requirements)], stage=stage
+                )
         self.event("success", f"Converter commit {self.converter_commit}", stage=stage)
 
     def optimize_model(self, spec: ModelSpec) -> Path:
@@ -154,7 +270,7 @@ class PipelineRunner:
         repo_folder.mkdir(parents=True, exist_ok=True)
         if self.converter_commit is None:
             raise PipelineError("Converter was not prepared before optimization.")
-        self.event("stage", f"Building {spec.display_name}", model=spec.key, stage=stage)
+        self.event("stage", f"Building assistant GGUFs: {spec.display_name}", model=spec.key, stage=stage)
         for output_format in self.config.formats:
             artifact = repo_folder / spec.artifact_filename(output_format)
             if artifact.exists() and not self.config.force:
@@ -203,8 +319,65 @@ class PipelineRunner:
             converter_ref_requested=self.config.ik_ref,
             converter_commit=self.converter_commit,
         )
-        self.event("success", f"HF-ready repository folder: {repo_folder}", model=spec.key, stage=stage)
+        self.event(
+            "success", f"HF-ready assistant repository folder: {repo_folder}", model=spec.key, stage=stage
+        )
         return repo_folder
+
+    def prepare_benchmark(self, spec: ModelSpec) -> Path:
+        stage = "benchmark"
+        target_metadata = self.read_target_metadata(spec)
+        target_path = (self.target_folder(spec) / str(target_metadata["primary_file"])).resolve()
+        assistant_folder = self.publish_folder(spec).resolve()
+        assistant_files = {
+            fmt: assistant_folder / spec.artifact_filename(fmt)
+            for fmt in self.config.formats
+            if (assistant_folder / spec.artifact_filename(fmt)).is_file()
+        }
+        if not assistant_files:
+            raise PipelineError(
+                f"No built assistant GGUF exists for {spec.key}; run download + optimize first."
+            )
+        self.event(
+            "stage",
+            f"Preparing MTP benchmark pairing: target {self.config.target_quants[spec.key]} + {', '.join(assistant_files)} assistant",
+            model=spec.key,
+            stage=stage,
+        )
+        plan_path = write_benchmark_bundle(
+            benchmark_root=self.config.benchmark_root,
+            spec=spec,
+            target_metadata=target_metadata,
+            target_path=target_path,
+            target_quant=self.config.target_quants[spec.key],
+            assistant_folder=assistant_folder,
+            assistant_files=assistant_files,
+            draft_max_values=self.config.benchmark_draft_max,
+            target_gpu_layers=self.config.target_gpu_layers,
+            draft_gpu_layers=self.config.draft_gpu_layers,
+            context_size=self.config.context_size,
+            benchmark_tokens=self.config.benchmark_tokens,
+            include_spec_autotune=self.config.include_spec_autotune,
+            hardware_report=detect_hardware().as_json() if not self.config.dry_run else {"dry_run": True},
+            runtime_manifest={"llama_server": str(self.config.llama_server)} if self.config.llama_server else None,
+        )
+        self.event(
+            "success", f"Benchmark plan and launch scripts: {plan_path.parent}", model=spec.key, stage=stage
+        )
+        if self.config.execute_benchmarks and not self.config.dry_run:
+            assert self.config.llama_server is not None
+            try:
+                results_json, _ = execute_benchmark_plan(
+                    plan_path=plan_path,
+                    llama_server=self.config.llama_server,
+                    port=self.config.benchmark_port,
+                    repetitions=self.config.benchmark_repetitions,
+                    warmup_requests=self.config.benchmark_warmup_requests,
+                )
+            except BenchmarkError as exc:
+                raise PipelineError(str(exc)) from exc
+            self.event("success", f"Measured benchmark results: {results_json}", model=spec.key, stage=stage)
+        return plan_path.parent
 
     def upload_repository(self, spec: ModelSpec) -> None:
         stage = "upload"
@@ -241,17 +414,15 @@ class PipelineRunner:
             )
         except Exception as exc:
             raise PipelineError(f"Failed uploading {spec.display_name}: {exc}") from exc
-        self.event("success", f"Uploaded Hugging Face model repository: {repo_id}", model=spec.key, stage=stage)
+        self.event(
+            "success", f"Uploaded Hugging Face model repository: {repo_id}", model=spec.key, stage=stage
+        )
 
     def _run(self, command: list[str], *, model: str | None = None, stage: str | None = None) -> None:
         safe = " ".join(command)
         self.event("command", f"$ {safe}", model=model, stage=stage)
         process = subprocess.Popen(
-            command,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            env=os.environ.copy(),
+            command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=os.environ.copy()
         )
         assert process.stdout is not None
         for line in process.stdout:
@@ -268,6 +439,13 @@ class PipelineRunner:
             return subprocess.check_output(list(command), text=True, stderr=subprocess.STDOUT)
         except subprocess.CalledProcessError as exc:
             raise PipelineError(exc.output.strip() or "Command failed") from exc
+
+    @staticmethod
+    def _read_json(path: Path) -> dict[str, object]:
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            raise PipelineError(f"Damaged metadata file: {path}") from exc
 
 
 def verify_all(output_root: Path) -> dict[str, list[str]]:

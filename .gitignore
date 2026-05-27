@@ -13,6 +13,7 @@ __pycache__/
 # Conversion/download artefacts
 work/
 outputs/
+benchmarks/
 *.gguf
 *.safetensors
 *.part

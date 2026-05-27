@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ik-llama-server-mtp-model-formatter"
-version = "1.0.0"
-description = "Terminal workflow for formatting official Gemma 4 MTP assistant models as ik_llama.cpp GGUF Hugging Face repositories."
+version = "2.0.0"
+description = "Hardware-aware Gemma 4 MTP GGUF formatter, CUDA runtime builder, benchmarker and local API launcher."
 readme = "README.md"
 requires-python = ">=3.10"
 authors = [{name = "Sergio Mykhlin"}]

@@ -9,9 +9,14 @@ class ModelSpec:
     display_name: str
     assistant_repo: str
     target_repo: str
+    target_gguf_repo: str
     target_family: str
     architecture: str
     publish_folder: str
+
+    @property
+    def target_stem(self) -> str:
+        return self.target_repo.split("/", 1)[1]
 
     def artifact_filename(self, output_format: str) -> str:
         if output_format not in FORMAT_LABELS:
@@ -26,8 +31,8 @@ FORMAT_LABELS: dict[str, str] = {
 }
 
 FORMAT_DESCRIPTIONS: dict[str, str] = {
-    "bf16": "BF16 reference-quality GGUF; largest file and best fidelity.",
-    "q8_0": "Q8_0 optimized GGUF; near-reference fidelity with smaller disk and transfer cost.",
+    "bf16": "BF16 reference-quality assistant GGUF; largest output and best fidelity.",
+    "q8_0": "Q8_0 assistant GGUF; near-reference fidelity with smaller disk and transfer cost.",
 }
 
 MODEL_REGISTRY: dict[str, ModelSpec] = {
@@ -36,6 +41,7 @@ MODEL_REGISTRY: dict[str, ModelSpec] = {
         display_name="Gemma 4 E2B IT Assistant",
         assistant_repo="google/gemma-4-E2B-it-assistant",
         target_repo="google/gemma-4-E2B-it",
+        target_gguf_repo="bartowski/google_gemma-4-E2B-it-GGUF",
         target_family="Gemma 4 E2B IT",
         architecture="dense / per-layer embeddings",
         publish_folder="gemma-4-E2B-it-assistant-GGUF-ik",
@@ -45,6 +51,7 @@ MODEL_REGISTRY: dict[str, ModelSpec] = {
         display_name="Gemma 4 E4B IT Assistant",
         assistant_repo="google/gemma-4-E4B-it-assistant",
         target_repo="google/gemma-4-E4B-it",
+        target_gguf_repo="bartowski/google_gemma-4-E4B-it-GGUF",
         target_family="Gemma 4 E4B IT",
         architecture="dense / per-layer embeddings",
         publish_folder="gemma-4-E4B-it-assistant-GGUF-ik",
@@ -54,6 +61,7 @@ MODEL_REGISTRY: dict[str, ModelSpec] = {
         display_name="Gemma 4 26B-A4B IT Assistant",
         assistant_repo="google/gemma-4-26B-A4B-it-assistant",
         target_repo="google/gemma-4-26B-A4B-it",
+        target_gguf_repo="bartowski/google_gemma-4-26B-A4B-it-GGUF",
         target_family="Gemma 4 26B-A4B IT",
         architecture="mixture-of-experts",
         publish_folder="gemma-4-26B-A4B-it-assistant-GGUF-ik",
@@ -63,6 +71,7 @@ MODEL_REGISTRY: dict[str, ModelSpec] = {
         display_name="Gemma 4 31B IT Assistant",
         assistant_repo="google/gemma-4-31B-it-assistant",
         target_repo="google/gemma-4-31B-it",
+        target_gguf_repo="bartowski/google_gemma-4-31B-it-GGUF",
         target_family="Gemma 4 31B IT",
         architecture="dense",
         publish_folder="gemma-4-31B-it-assistant-GGUF-ik",
