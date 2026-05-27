@@ -233,6 +233,7 @@ def execute_benchmark_plan(
     prompt: str | None = None,
     prompts: Sequence[str] | None = None,
     warmup_requests: int = 1,
+    continue_on_error: bool = True,
 ) -> tuple[Path, Path]:
     if not plan_path.exists():
         raise BenchmarkError(f"Benchmark plan not found: {plan_path}")
@@ -242,11 +243,15 @@ def execute_benchmark_plan(
     bundle = plan_path.parent
     log_dir = bundle / "logs"
     log_dir.mkdir(exist_ok=True)
+    # A previous winning profile must never survive a later run in which all MTP profiles fail.
+    (bundle / "recommended_serve_profile.json").unlink(missing_ok=True)
     selected_prompts = tuple(prompts or ((prompt,) if prompt else DEFAULT_BENCHMARK_PROMPTS))
     measurements: list[dict[str, Any]] = []
+    failures: list[dict[str, Any]] = []
     for profile in plan["profiles"]:
         log_path = log_dir / f"{profile['id']}.log"
         command = [str(llama_server), *profile["args"], "--host", "127.0.0.1", "--port", str(port)]
+        profile_error: str | None = None
         with log_path.open("w", encoding="utf-8") as log:
             process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, text=True)
             try:
@@ -277,6 +282,8 @@ def execute_benchmark_plan(
                             }
                         )
                         measurements.append(measurement)
+            except BenchmarkError as exc:
+                profile_error = str(exc)
             finally:
                 process.terminate()
                 try:
@@ -288,6 +295,19 @@ def execute_benchmark_plan(
         for measurement in measurements:
             if measurement["profile_id"] == profile["id"]:
                 measurement["runtime_diagnostics"] = diagnostics
+        if profile_error:
+            failure = {
+                "profile_id": profile["id"],
+                "label": profile["label"],
+                "assistant_format": profile["assistant_format"],
+                "error": profile_error,
+                "log": str(log_path),
+                "log_tail": _tail_log(log_path),
+                "runtime_diagnostics": diagnostics,
+            }
+            failures.append(failure)
+            if not continue_on_error:
+                raise BenchmarkError(f"{profile_error}; inspect {log_path}")
     result = {
         "plan": str(plan_path),
         "llama_server": str(llama_server),
@@ -296,12 +316,16 @@ def execute_benchmark_plan(
         "warmup_requests": warmup_requests,
         "prompts": list(selected_prompts),
         "measurements": measurements,
+        "failures": failures,
     }
     results_json = bundle / "benchmark_results.json"
     results_md = bundle / "benchmark_summary.md"
     results_json.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
-    results_md.write_text(_render_results_markdown(plan, measurements), encoding="utf-8")
+    results_md.write_text(_render_results_markdown(plan, measurements, failures), encoding="utf-8")
     _write_recommended_profile(bundle, plan, measurements)
+    if not measurements:
+        first = failures[0]["error"] if failures else "No completed measurements were recorded."
+        raise BenchmarkError(f"No benchmark profile completed. {first} Report: {results_md}")
     return results_json, results_md
 
 
@@ -315,7 +339,9 @@ def _wait_for_server(process: subprocess.Popen[str], port: int, timeout: int, lo
             with urllib.request.urlopen(health, timeout=2) as response:
                 if 200 <= response.status < 300:
                     return
-        except (urllib.error.URLError, TimeoutError):
+        except (urllib.error.URLError, TimeoutError, OSError):
+            # A server loading large CUDA/GGUF models may accept and reset a probe connection
+            # before its HTTP health endpoint is fully ready. Retry while the process remains alive.
             time.sleep(1)
     raise BenchmarkError(f"Timed out waiting for llama-server; inspect {log_path}")
 
@@ -351,6 +377,12 @@ def _request_completion(*, port: int, prompt: str, max_tokens: int) -> dict[str,
     }
 
 
+def _tail_log(log_path: Path, lines: int = 40) -> list[str]:
+    if not log_path.exists():
+        return []
+    return log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-lines:]
+
+
 def _extract_log_diagnostics(log_path: Path) -> dict[str, Any]:
     text = log_path.read_text(encoding="utf-8", errors="replace") if log_path.exists() else ""
     relevant = [line.strip() for line in text.splitlines() if re.search(r"mtp|spec|draft|accept", line, re.I)]
@@ -382,7 +414,9 @@ def _write_recommended_profile(bundle: Path, plan: dict[str, Any], measurements:
     (bundle / "recommended_serve_profile.json").write_text(json.dumps(output, indent=2) + "\n", encoding="utf-8")
 
 
-def _render_results_markdown(plan: dict[str, Any], measurements: list[dict[str, Any]]) -> str:
+def _render_results_markdown(
+    plan: dict[str, Any], measurements: list[dict[str, Any]], failures: list[dict[str, Any]] | None = None
+) -> str:
     grouped: dict[str, list[float]] = {}
     for entry in measurements:
         speed = entry.get("wall_tokens_per_second")
@@ -392,4 +426,12 @@ def _render_results_markdown(plan: dict[str, Any], measurements: list[dict[str, 
         f"| `{profile}` | {len(values)} | {mean(values):.4f} | {min(values):.4f} | {max(values):.4f} |"
         for profile, values in sorted(grouped.items(), key=lambda item: mean(item[1]), reverse=True)
     )
-    return f"""# MTP benchmark results — {plan['model']['key']}\n\nTarget: `{plan['model']['target_gguf_repository']}` / `{plan['model']['target_quant']}`\n\n| Profile | Requests | Average wall tok/s | Minimum | Maximum |\n|---|---:|---:|---:|---:|\n{rows}\n\nEach profile is warmed once and measured over the same multi-prompt request set. The fastest measured MTP profile is saved in `recommended_serve_profile.json` for `ik-mtp-formatter serve --profile best`. Runtime logs are retained for available MTP/speculative diagnostics.\n"""
+    failed_rows = "\n".join(
+        f"| `{entry['profile_id']}` | {entry['error']} | `{entry['log']}` |" for entry in (failures or [])
+    )
+    failures_section = (
+        "\n## Profiles that failed\n\n| Profile | Error | Log |\n|---|---|---|\n" + failed_rows + "\n"
+        if failed_rows
+        else ""
+    )
+    return f"""# MTP benchmark results — {plan['model']['key']}\n\nTarget: `{plan['model']['target_gguf_repository']}` / `{plan['model']['target_quant']}`\n\n| Profile | Requests | Average wall tok/s | Minimum | Maximum |\n|---|---:|---:|---:|---:|\n{rows}\n{failures_section}\nEach profile is warmed once and measured over the same multi-prompt request set. A failing assistant/profile is recorded and skipped so viable profiles can still be compared. The fastest measured MTP profile is saved in `recommended_serve_profile.json` for `ik-mtp-formatter serve --profile best`. Runtime logs are retained for available MTP/speculative diagnostics.\n"""

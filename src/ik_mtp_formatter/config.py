@@ -50,6 +50,8 @@ class PipelineConfig:
     work_root: Path = field(default_factory=lambda: Path("work"))
     output_root: Path = field(default_factory=lambda: Path("outputs"))
     benchmark_root: Path = field(default_factory=lambda: Path("benchmarks"))
+    converter_source_dir: Path | None = None
+    converter_venv_dir: Path | None = None
     source_revision: str = "main"
     target_revision: str = "main"
     ik_repo: str = "https://github.com/ikawrakow/ik_llama.cpp.git"
@@ -71,6 +73,7 @@ class PipelineConfig:
     benchmark_port: int = 8090
     benchmark_repetitions: int = 1
     benchmark_warmup_requests: int = 1
+    benchmark_continue_on_error: bool = True
 
     @classmethod
     def with_environment(
@@ -144,7 +147,7 @@ class PipelineConfig:
 
     def public_summary(self) -> dict[str, object]:
         result = asdict(self)
-        for field_name in ("work_root", "output_root", "benchmark_root", "llama_server"):
+        for field_name in ("work_root", "output_root", "benchmark_root", "converter_source_dir", "converter_venv_dir", "llama_server"):
             value = result.get(field_name)
             result[field_name] = str(value) if value is not None else None
         result["hf_token"] = "configured" if self.hf_token else "not configured"

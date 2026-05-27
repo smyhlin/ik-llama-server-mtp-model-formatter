@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -37,7 +38,9 @@ class PipelineRunner:
         config.validate()
         self.config = config
         self.emit = emit or (lambda event: None)
-        self.converter_dir = config.work_root / "ik_llama.cpp"
+        self.converter_dir = config.converter_source_dir or (config.work_root / "ik_llama.cpp")
+        self.converter_venv_dir = config.converter_venv_dir or (config.work_root / ".venvs" / "ik-gguf-converter")
+        self.converter_python: Path | None = None
         self.sources_dir = config.work_root / "sources"
         self.targets_dir = config.work_root / "benchmark-targets"
         self.converter_commit: str | None = None
@@ -57,9 +60,18 @@ class PipelineRunner:
                 self.download_source(MODEL_REGISTRY[key])
 
         if "optimize" in self.config.stages:
-            self.prepare_converter()
-            for key in self.config.models:
-                built.append(self.optimize_model(MODEL_REGISTRY[key]))
+            if not self.config.force and self._all_requested_assistant_artifacts_exist():
+                self.event(
+                    "info",
+                    "All requested assistant GGUF artifacts already exist; skipping converter setup and rebuild. "
+                    "Use --force to regenerate them.",
+                    stage="optimize",
+                )
+                built.extend(self.publish_folder(MODEL_REGISTRY[key]) for key in self.config.models)
+            else:
+                self.prepare_converter()
+                for key in self.config.models:
+                    built.append(self.optimize_model(MODEL_REGISTRY[key]))
 
         if "target_download" in self.config.stages:
             for key in self.config.models:
@@ -91,6 +103,32 @@ class PipelineRunner:
     def target_metadata_path(self, spec: ModelSpec) -> Path:
         return self.target_folder(spec) / ".ik_mtp_target.json"
 
+    @staticmethod
+    def _has_gguf_magic(path: Path) -> bool:
+        """Return True only for a real GGUF container, never a dry-run placeholder."""
+        if not path.is_file() or path.stat().st_size < 4:
+            return False
+        try:
+            with path.open("rb") as handle:
+                return handle.read(4) == b"GGUF"
+        except OSError:
+            return False
+
+    def _assistant_artifact_is_reusable(self, path: Path) -> bool:
+        if self.config.dry_run:
+            return path.is_file() and path.stat().st_size > 0
+        return self._has_gguf_magic(path)
+
+    def _all_requested_assistant_artifacts_exist(self) -> bool:
+        return all(
+            self._assistant_artifact_is_reusable(
+                self.publish_folder(MODEL_REGISTRY[key])
+                / MODEL_REGISTRY[key].artifact_filename(output_format)
+            )
+            for key in self.config.models
+            for output_format in self.config.formats
+        )
+
     def download_source(self, spec: ModelSpec) -> Path:
         stage = "download"
         folder = self.source_folder(spec)
@@ -98,6 +136,16 @@ class PipelineRunner:
         self.event(
             "stage", f"Hugging Face assistant snapshot: {spec.assistant_repo}", model=spec.key, stage=stage
         )
+        metadata_path = self.source_metadata_path(spec)
+        if metadata_path.exists() and not self.config.force and any(folder.glob("*.safetensors")):
+            metadata = self._read_json(metadata_path)
+            self.event(
+                "info",
+                f"Reusing downloaded assistant snapshot pinned at {str(metadata.get('commit', 'unknown'))[:12]}.",
+                model=spec.key,
+                stage=stage,
+            )
+            return folder
         if self.config.dry_run:
             metadata = {
                 "repository": spec.assistant_repo,
@@ -251,16 +299,79 @@ class PipelineRunner:
         self.converter_commit = self._capture(
             ["git", "-C", str(self.converter_dir), "rev-parse", "HEAD"]
         ).strip()
+        self.converter_python = Path(sys.executable)
         if self.config.install_converter_requirements:
             requirements = self.converter_dir / "requirements.txt"
             if requirements.exists():
-                self.event(
-                    "info", "Installing converter Python requirements in the active venv.", stage=stage
-                )
-                self._run(
-                    [sys.executable, "-m", "pip", "install", "-q", "-r", str(requirements)], stage=stage
-                )
+                self.converter_python = self._prepare_converter_environment(requirements, stage)
         self.event("success", f"Converter commit {self.converter_commit}", stage=stage)
+
+    def _converter_requirements_fingerprint(self, requirements: Path) -> str:
+        """Hash root and nested converter pins plus environment setup policy.
+
+        ik_llama.cpp keeps package indexes and many pins in nested files referenced by
+        requirements.txt. Hashing only the root file caused stale/incomplete converter
+        environments to be reused after upstream dependency changes.
+        """
+        candidates = [requirements]
+        nested = requirements.parent / "requirements"
+        if nested.is_dir():
+            candidates.extend(sorted(nested.rglob("*.txt")))
+        digest = hashlib.sha256(b"converter-env-v3;uv-index-strategy=unsafe-first-match\n")
+        for candidate in candidates:
+            digest.update(str(candidate.relative_to(requirements.parent)).encode("utf-8"))
+            digest.update(b"\0")
+            digest.update(candidate.read_bytes())
+            digest.update(b"\0")
+        return digest.hexdigest()
+
+    def _prepare_converter_environment(self, requirements: Path, stage: str) -> Path:
+        """Create a clean converter-only uv environment and never pollute the app venv."""
+        python = self.converter_venv_dir / "bin" / "python"
+        stamp = self.converter_venv_dir / ".requirements.sha256"
+        digest = self._converter_requirements_fingerprint(requirements)
+        if python.exists() and stamp.exists() and stamp.read_text(encoding="utf-8").strip() == digest:
+            self.event("info", f"Reusing isolated converter environment: {self.converter_venv_dir}", stage=stage)
+            return python
+
+        self.converter_venv_dir.parent.mkdir(parents=True, exist_ok=True)
+        uv = shutil.which("uv")
+        if self.converter_venv_dir.exists():
+            self.event("info", f"Resetting stale/incomplete converter environment: {self.converter_venv_dir}", stage=stage)
+            shutil.rmtree(self.converter_venv_dir)
+
+        if uv:
+            self.event("info", "Creating fresh isolated converter environment with uv.", stage=stage)
+            self._run([uv, "venv", "--python", sys.executable, str(self.converter_venv_dir)], stage=stage)
+            uv_install = [
+                uv, "pip", "install", "--link-mode", "copy",
+                "--index-strategy", "unsafe-first-match",
+                "--python", str(python), "-q", "-r", str(requirements),
+            ]
+            self.event(
+                "info",
+                "Installing converter dependencies with compatible multi-index resolution for upstream PyTorch wheels.",
+                stage=stage,
+            )
+            try:
+                self._run(uv_install, stage=stage)
+            except Exception:
+                shutil.rmtree(self.converter_venv_dir, ignore_errors=True)
+                raise
+        else:
+            self.event(
+                "info",
+                "Creating fresh isolated converter environment; install uv for faster dependency setup.",
+                stage=stage,
+            )
+            self._run([sys.executable, "-m", "venv", str(self.converter_venv_dir)], stage=stage)
+            try:
+                self._run([str(python), "-m", "pip", "install", "-q", "-r", str(requirements)], stage=stage)
+            except Exception:
+                shutil.rmtree(self.converter_venv_dir, ignore_errors=True)
+                raise
+        stamp.write_text(digest + "\n", encoding="utf-8")
+        return python
 
     def optimize_model(self, spec: ModelSpec) -> Path:
         stage = "optimize"
@@ -274,8 +385,16 @@ class PipelineRunner:
         for output_format in self.config.formats:
             artifact = repo_folder / spec.artifact_filename(output_format)
             if artifact.exists() and not self.config.force:
-                self.event("info", f"Reusing existing {artifact.name}", model=spec.key, stage=stage)
-                continue
+                if self._assistant_artifact_is_reusable(artifact):
+                    self.event("info", f"Reusing existing {artifact.name}", model=spec.key, stage=stage)
+                    continue
+                self.event(
+                    "warning",
+                    f"Discarding invalid/non-GGUF artifact {artifact.name}; rebuilding it (likely a previous dry-run placeholder).",
+                    model=spec.key,
+                    stage=stage,
+                )
+                artifact.unlink(missing_ok=True)
             if self.config.dry_run:
                 artifact.write_bytes(
                     f"DRY RUN GGUF PLACEHOLDER for {spec.assistant_repo} {FORMAT_LABELS[output_format]}\n".encode()
@@ -286,9 +405,10 @@ class PipelineRunner:
                     raise PipelineError(f"Converter script not found: {converter}")
                 partial = artifact.with_name(f".{artifact.stem}.part.gguf")
                 partial.unlink(missing_ok=True)
+                converter_python = self.converter_python or Path(sys.executable)
                 self._run(
                     [
-                        sys.executable,
+                        str(converter_python),
                         str(converter),
                         str(source),
                         "--outtype",
@@ -302,6 +422,9 @@ class PipelineRunner:
                 )
                 if not partial.exists() or partial.stat().st_size == 0:
                     raise PipelineError(f"Converter did not create {partial}")
+                if not self._has_gguf_magic(partial):
+                    partial.unlink(missing_ok=True)
+                    raise PipelineError(f"Converter output is not a valid GGUF container: {artifact}")
                 partial.replace(artifact)
             self.event("success", f"Created {artifact.name}", model=spec.key, stage=stage)
         repository_formats = tuple(
@@ -338,6 +461,14 @@ class PipelineRunner:
             raise PipelineError(
                 f"No built assistant GGUF exists for {spec.key}; run download + optimize first."
             )
+        if not self.config.dry_run:
+            invalid_assistants = [path.name for path in assistant_files.values() if not self._has_gguf_magic(path)]
+            if invalid_assistants:
+                names = ", ".join(invalid_assistants)
+                raise PipelineError(
+                    f"Invalid assistant GGUF artifact(s) for {spec.key}: {names}. "
+                    "These are likely dry-run placeholders. Run the optimize stage again to rebuild real GGUF files."
+                )
         self.event(
             "stage",
             f"Preparing MTP benchmark pairing: target {self.config.target_quants[spec.key]} + {', '.join(assistant_files)} assistant",
@@ -373,6 +504,7 @@ class PipelineRunner:
                     port=self.config.benchmark_port,
                     repetitions=self.config.benchmark_repetitions,
                     warmup_requests=self.config.benchmark_warmup_requests,
+                    continue_on_error=self.config.benchmark_continue_on_error,
                 )
             except BenchmarkError as exc:
                 raise PipelineError(str(exc)) from exc

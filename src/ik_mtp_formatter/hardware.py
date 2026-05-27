@@ -36,6 +36,11 @@ class GPUInfo:
     driver_version: str | None = None
     compute_capability: str | None = None
     driver_cuda_max: str | None = None
+    memory_free_mib: int | None = None
+
+    @property
+    def available_memory_mib(self) -> int:
+        return self.memory_free_mib if self.memory_free_mib is not None else self.memory_mib
 
     @property
     def cuda_architecture(self) -> str | None:
@@ -128,7 +133,7 @@ def _query_gpus(runner: CommandRunner) -> tuple[GPUInfo, ...]:
     output = runner(
         [
             smi,
-            "--query-gpu=name,memory.total,driver_version,compute_cap",
+            "--query-gpu=name,memory.total,memory.free,driver_version,compute_cap",
             "--format=csv,noheader,nounits",
         ]
     )
@@ -136,7 +141,7 @@ def _query_gpus(runner: CommandRunner) -> tuple[GPUInfo, ...]:
     if not output:
         with_cc = False
         output = runner(
-            [smi, "--query-gpu=name,memory.total,driver_version", "--format=csv,noheader,nounits"]
+            [smi, "--query-gpu=name,memory.total,memory.free,driver_version", "--format=csv,noheader,nounits"]
         )
     gpus: list[GPUInfo] = []
     for line in output.splitlines():
@@ -147,14 +152,19 @@ def _query_gpus(runner: CommandRunner) -> tuple[GPUInfo, ...]:
             memory_mib = int(float(pieces[1]))
         except ValueError:
             continue
-        capability = pieces[3] if with_cc and len(pieces) > 3 else _fallback_compute_capability(pieces[0])
+        try:
+            memory_free_mib = int(float(pieces[2])) if len(pieces) > 2 else None
+        except ValueError:
+            memory_free_mib = None
+        capability = pieces[4] if with_cc and len(pieces) > 4 else _fallback_compute_capability(pieces[0])
         gpus.append(
             GPUInfo(
                 name=pieces[0],
                 memory_mib=memory_mib,
-                driver_version=pieces[2] if len(pieces) > 2 else None,
+                driver_version=pieces[3] if len(pieces) > 3 else None,
                 compute_capability=capability,
                 driver_cuda_max=driver_cuda_max,
+                memory_free_mib=memory_free_mib,
             )
         )
     return tuple(gpus)

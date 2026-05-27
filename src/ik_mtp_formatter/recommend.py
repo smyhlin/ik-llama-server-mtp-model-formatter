@@ -59,7 +59,9 @@ def _budget(profile: HardwareProfile, key: str) -> int | None:
     if not gpu:
         return None
     # Avoid filling VRAM to 100%: hold space for KV cache, runtime workspaces and MTP drafter.
-    return max(0, int(gpu.memory_mib * 0.88) - 2048 - _ASSISTANT_RESERVE_MIB[key])
+    # Use live free VRAM when available; desktop/display workloads can occupy several GiB on WSL GPUs.
+    available_mib = gpu.available_memory_mib
+    return max(0, int(available_mib * 0.95) - 2048 - _ASSISTANT_RESERVE_MIB[key])
 
 
 def _choose_quant(
@@ -86,7 +88,7 @@ def _choose_quant(
                     size_mib,
                     budget_mib,
                     True,
-                    "Selected the highest-preference quant fitting the conservative full-GPU VRAM budget.",
+                    "Selected the highest-preference quant fitting the conservative currently-available GPU VRAM budget.",
                 )
         smallest = min(measurable, key=lambda item: item.total_size_bytes or 0)
         size_mib = int((smallest.total_size_bytes or 0) / _MIB)

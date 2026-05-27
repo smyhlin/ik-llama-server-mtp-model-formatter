@@ -1,5 +1,7 @@
 # ik llama server MTP Model Formatter
 
+> v2.1.1: idempotent converter setup, cached-artifact fast path, resilient benchmarking, and cached CUDA-runtime reuse.
+
 Hardware-aware terminal toolkit for building and publishing **Gemma 4 MTP assistant GGUFs**, pairing them with user-selected prebuilt target GGUFs, compiling `ik_llama.cpp`, measuring speculative/MTP performance, and serving the best measured pairing through a local OpenAI-compatible API endpoint.
 
 ## What v2 adds
@@ -8,7 +10,7 @@ Hardware-aware terminal toolkit for building and publishing **Gemma 4 MTP assist
 - Safe Ubuntu/WSL dependency installation: under WSL it installs a **CUDA toolkit-only** package and never attempts to install a Linux NVIDIA driver.
 - Automatic `ik_llama.cpp` CUDA build with the detected GPU architecture, for example RTX 5090 → `CMAKE_CUDA_ARCHITECTURES=120`.
 - WSL-aware runtime build placement: when the project lives on `/mnt/c`, the compiled runtime defaults to Linux storage under `~/.cache/ik-mtp-formatter/` for faster compilation.
-- VRAM-aware automatic target-model and quant recommendation with `quality`, `balanced`, and `speed` policies.
+- VRAM-aware automatic target-model and quant recommendation with `quality`, `balanced`, and `speed` policies; it uses current available VRAM when `nvidia-smi` reports it, not only card capacity.
 - One-command automated workflow: choose a viable pairing, build/download assets, compile runtime, execute a multi-prompt MTP benchmark and select the fastest measured serving profile.
 - Standalone `serve` command for local API tests with safe localhost defaults and authenticated external binding protection.
 - A corrected real Hugging Face assistant download path and enhanced target file-size metadata handling.
@@ -33,9 +35,11 @@ sudo apt-get update
 sudo apt-get install -y git python3 python3-venv python3-pip
 cp .env.example .env
 # Put HF_TOKEN into .env, or run `hf auth login`, for gated Google assistant downloads/uploads.
-./install.sh
+./install.sh  # bootstraps uv when available, then installs into .venv
 ./run.sh
 ```
+
+`uv` speeds Python environment and dependency installation; CUDA compilation and multi-gigabyte GGUF downloads remain the dominant runtime costs. The formatter installs `ik_llama.cpp` converter requirements in a separate cached environment so its pins cannot downgrade the formatter application dependencies. When requested assistant GGUFs already exist, `auto-run` now skips converter setup and rebuild entirely unless `--force` is requested.
 
 The default TUI now begins with hardware detection and offers automatic safe dependency setup, runtime compilation, VRAM-aware model selection and automatic benchmark execution.
 
@@ -70,7 +74,7 @@ To benchmark every family whose recommended target quant conservatively fits det
   --repetitions 2
 ```
 
-If your assistant and target GGUF outputs already exist, they are reused unless you pass `--force` to the ordinary `run` command.
+If your assistant and target GGUF outputs already exist, they are reused unless you pass `--force` to the ordinary `run` command. `auto-run` also reuses a compatible compiled `llama-server`; pass `--clean-build` only when you intentionally want to update/rebuild the CUDA runtime.
 
 ## Hardware and CUDA commands
 
@@ -173,7 +177,7 @@ benchmarks/31b/recommended_serve_profile.json
 benchmarks/31b/logs/
 ```
 
-`recommended_serve_profile.json` selects the fastest measured **MTP** profile. Logs preserve available speculative/MTP/acceptance diagnostic lines for later inspection.
+`recommended_serve_profile.json` selects the fastest measured **MTP** profile. Health checks tolerate transient connection resets while large models are initializing, and a genuinely failing profile is recorded/skipped rather than aborting every remaining Q8/BF16 test. Logs preserve available speculative/MTP/acceptance diagnostic lines for later inspection.
 
 ## Start the local API endpoint
 
@@ -268,3 +272,7 @@ python -m ik_mtp_formatter verify --output-root outputs
 - NVIDIA CUDA on WSL guide: <https://docs.nvidia.com/cuda/wsl-user-guide/index.html>
 - NVIDIA CUDA compute capability list: <https://developer.nvidia.com/cuda/gpus>
 - Bartowski target GGUF repositories listed in the pairing table above.
+
+### Dry-run placeholders are never reused as real models
+
+A prior `--dry-run` creates tiny placeholder `.gguf` files for workflow testing only. In v2.1.2+, any real `run` or `auto-run` checks for the `GGUF` file magic header and automatically rebuilds invalid `DRY RUN` artifacts before benchmarking or upload. v2.1.4 handles the PyTorch CPU index even when it is declared in nested upstream converter requirements, and automatically replaces stale or partially installed converter environments using `uv venv`.

@@ -77,3 +77,24 @@ def test_best_serve_profile_prefers_aggregated_recommendation_file(tmp_path: Pat
         json.dumps({"selected_profile_id": "mtp-stable"})
     )
     assert select_profile(plan, tmp_path, "best")["id"] == "mtp-stable"
+
+
+def test_recommendation_uses_currently_available_vram_not_only_capacity() -> None:
+    gib = 1024**3
+    constrained = HardwareProfile(
+        system="Linux", distro_id="ubuntu", distro_version="24.04", is_wsl=True,
+        total_ram_mib=65536, cpu_name="cpu",
+        gpus=(GPUInfo("NVIDIA GeForce RTX 5090", 32768, "596", "12.0", "13.2", memory_free_mib=17000),),
+        nvcc_path="/usr/local/cuda/bin/nvcc", cuda_toolkit_version="13.2",
+        cudart_paths=("/usr/local/cuda/lib64/libcudart.so",),
+    )
+    catalogues = {
+        key: {"Q8_0": TargetQuantSelection("Q8_0", (f"{key}.gguf",), 4 * gib)}
+        for key in ("e2b", "e4b")
+    }
+    catalogues.update({
+        "26b-a4b": {"Q6_K_L": TargetQuantSelection("Q6_K_L", ("26.gguf",), 21 * gib), "Q4_K_M": TargetQuantSelection("Q4_K_M", ("26q4.gguf",), 14 * gib)},
+        "31b": {"Q5_K_L": TargetQuantSelection("Q5_K_L", ("31.gguf",), 21 * gib), "IQ3_M": TargetQuantSelection("IQ3_M", ("31iq.gguf",), 12 * gib)},
+    })
+    result = recommend_models(constrained, policy="quality", catalogues=catalogues)
+    assert result.target_quants["31b"] == "IQ3_M"

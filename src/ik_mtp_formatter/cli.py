@@ -143,7 +143,7 @@ def parser() -> argparse.ArgumentParser:
     auto.add_argument("--warmup-requests", type=int, default=1)
     auto.add_argument("--benchmark-port", type=int, default=8090)
     auto.add_argument("--dry-run", action="store_true")
-    auto.add_argument("--clean-build", action="store_true")
+    auto.add_argument("--clean-build", action="store_true", help="force a clean CUDA/runtime rebuild instead of reusing a compatible binary")
 
     upload = commands.add_parser("upload", help="upload existing HF-ready assistant repository folders")
     add_shared_pipeline_args(upload)
@@ -230,6 +230,7 @@ def render_hardware(profile: HardwareProfile) -> None:
     table.add_row("GPU", gpu.name if gpu else "No NVIDIA GPU detected")
     if gpu:
         table.add_row("GPU VRAM", f"{gpu.memory_mib / 1024:.1f} GiB")
+        table.add_row("GPU VRAM available now", f"{gpu.available_memory_mib / 1024:.1f} GiB")
         table.add_row("Driver / CUDA max", f"{gpu.driver_version or '-'} / {gpu.driver_cuda_max or '-'}")
         table.add_row("Compute capability / build arch", f"{gpu.compute_capability or '-'} / sm_{gpu.cuda_architecture or '-'}")
     table.add_row("CUDA Toolkit", profile.cuda_toolkit_version or "not detected")
@@ -406,16 +407,19 @@ def run_auto(args: argparse.Namespace) -> None:
     )
     if not models:
         models = (recommendation.recommended_model,)
+    runtime_source = args.runtime_source or default_runtime_source(profile, args.work_root)
     llama_server = find_llama_server(args.work_root, profile)
     if args.build_runtime and not args.dry_run:
         result = build_runtime(
             profile,
-            source_dir=args.runtime_source or default_runtime_source(profile, args.work_root),
+            source_dir=runtime_source,
             repo=args.ik_repo,
             ref=args.ik_ref,
             clean=args.clean_build,
+            reuse_existing=not args.clean_build,
             emit=lambda line: console.print(line, style="dim"),
         )
+        runtime_source = Path(result.source_dir)
         llama_server = Path(result.llama_server)
     if not args.dry_run and not llama_server:
         raise RuntimeSetupError("No compiled llama-server found. Add --build-runtime or run setup/runtime-build first.")
@@ -427,6 +431,8 @@ def run_auto(args: argparse.Namespace) -> None:
         work_root=args.work_root,
         output_root=args.output_root,
         benchmark_root=args.benchmark_root,
+        converter_source_dir=runtime_source if not args.dry_run else None,
+        converter_venv_dir=(runtime_source.parent / "venvs" / "converter") if not args.dry_run else None,
         source_revision=args.source_revision,
         target_revision=args.target_revision,
         ik_repo=args.ik_repo,
@@ -445,7 +451,15 @@ def run_auto(args: argparse.Namespace) -> None:
         benchmark_warmup_requests=args.warmup_requests,
     )
     PipelineRunner(cfg, print_event).run()
-    console.print("[green]✓[/green] Automatic flow completed. Use `./run.sh serve --model MODEL --profile best` to start the local API.")
+    missing_best = [key for key in models if not (args.benchmark_root / key / "recommended_serve_profile.json").exists()]
+    if missing_best:
+        console.print(
+            "[yellow]Automatic flow completed, but no successful MTP serving profile was selected for: "
+            + ", ".join(missing_best)
+            + ". Inspect benchmark summaries/logs before serving.[/yellow]"
+        )
+    else:
+        console.print("[green]✓[/green] Automatic flow completed. Use `./run.sh serve --model MODEL --profile best` to start the local API.")
 
 
 def print_event(event: PipelineEvent) -> None:

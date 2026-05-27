@@ -46,9 +46,11 @@ class TerminalWizard:
                     self.console.print(Panel(str(exc), title="Dependency installation failed", border_style="red"))
                     return 1
         llama_server: Path | None = None
+        runtime_source: Path | None = None
         if Confirm.ask("Compile/update ik_llama.cpp llama-server for detected hardware now?", default=True):
             source_default = default_runtime_source(profile, work_root)
             source_dir = Path(Prompt.ask("Runtime source/build directory", default=str(source_default))).expanduser()
+            runtime_source = source_dir
             try:
                 result = build_runtime(
                     profile,
@@ -56,6 +58,7 @@ class TerminalWizard:
                     repo="https://github.com/ikawrakow/ik_llama.cpp.git",
                     ref=ik_ref,
                     emit=lambda line: self.console.print(f"[dim]{line}[/dim]"),
+                    reuse_existing=True,
                 )
                 llama_server = Path(result.llama_server)
                 self.console.print(f"[green]✓[/green] Built llama-server: {llama_server}")
@@ -85,6 +88,8 @@ class TerminalWizard:
             work_root=work_root,
             output_root=output_root,
             benchmark_root=benchmark_root,
+            converter_source_dir=runtime_source,
+            converter_venv_dir=(runtime_source.parent / "venvs" / "converter") if runtime_source else None,
             ik_ref=ik_ref,
             benchmark_draft_max=(1, 2, 3),
             include_spec_autotune=True,
@@ -157,7 +162,8 @@ class TerminalWizard:
         gpu = profile.primary_gpu
         table.add_row("Platform", f"{profile.system}{' / WSL' if profile.is_wsl else ''}")
         table.add_row("GPU", gpu.name if gpu else "CPU mode")
-        table.add_row("VRAM", f"{gpu.memory_mib / 1024:.1f} GiB" if gpu else "-")
+        table.add_row("VRAM total", f"{gpu.memory_mib / 1024:.1f} GiB" if gpu else "-")
+        table.add_row("VRAM available now", f"{gpu.available_memory_mib / 1024:.1f} GiB" if gpu else "-")
         table.add_row("CUDA build arch", f"sm_{gpu.cuda_architecture}" if gpu and gpu.cuda_architecture else "-")
         table.add_row("CUDA Toolkit", profile.cuda_toolkit_version or "missing")
         table.add_row("CUDA compilation ready", "yes" if profile.cuda_toolkit_ready else "no")

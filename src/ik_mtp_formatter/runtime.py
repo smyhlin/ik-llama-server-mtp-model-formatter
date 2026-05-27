@@ -137,6 +137,23 @@ def prepare_runtime_source(
         raise RuntimeSetupError(f"Failed to clone/update ik_llama.cpp at ref {ref}.") from exc
 
 
+def _runtime_matches_profile(result: RuntimeBuildResult | None, profile: HardwareProfile) -> bool:
+    if not result or not Path(result.llama_server).exists():
+        return False
+    expected_backend = "cuda" if profile.has_nvidia_gpu else "cpu"
+    if result.backend != expected_backend:
+        return False
+    if expected_backend == "cuda" and result.cuda_architecture != profile.recommended_cuda_architecture:
+        return False
+    return True
+
+
+def reusable_runtime(work_root: Path, profile: HardwareProfile) -> RuntimeBuildResult | None:
+    source = default_runtime_source(profile, work_root)
+    manifest = load_runtime_manifest(source.parent / "runtime_manifest.json")
+    return manifest if _runtime_matches_profile(manifest, profile) else None
+
+
 def build_runtime(
     profile: HardwareProfile,
     *,
@@ -147,7 +164,15 @@ def build_runtime(
     clean: bool = False,
     jobs: int | None = None,
     emit: Callable[[str], None] = print,
+    reuse_existing: bool = False,
 ) -> RuntimeBuildResult:
+    if reuse_existing and not clean:
+        existing = load_runtime_manifest(source_dir.parent / "runtime_manifest.json")
+        if _runtime_matches_profile(existing, profile):
+            assert existing is not None
+            emit(f"Reusing compatible compiled llama-server: {existing.llama_server}")
+            emit("Use --clean-build to fetch/rebuild the runtime explicitly.")
+            return existing
     prepare_runtime_source(source_dir, repo=repo, ref=ref, emit=emit)
     build_dir = build_dir or source_dir / "build-mtp-runtime"
     if clean and build_dir.exists():
@@ -171,7 +196,8 @@ def build_runtime(
         if root:
             cmake.append(f"-DCUDAToolkit_ROOT={root}")
     jobs = jobs or max(1, os.cpu_count() or 1)
-    build = ["cmake", "--build", str(build_dir), "--config", "Release", "-j", str(jobs)]
+    # Building only the API runtime target avoids spending time compiling unrelated tests and tools.
+    build = ["cmake", "--build", str(build_dir), "--config", "Release", "--target", "llama-server", "-j", str(jobs)]
     commands = (tuple(cmake), tuple(build))
     for command in commands:
         emit(f"$ {_display_command(command)}")
